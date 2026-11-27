@@ -1,0 +1,256 @@
+#![no_std]
+#![no_main]
+
+use defmt_rtt as _; 
+use panic_probe as _;
+
+use embedded_hal::Pwm; 
+use embassy_executor::Spawner;
+use embassy_stm32::gpio::{Input, Level, Output, OutputType, Pull, Speed}; 
+use embassy_stm32::spi::{Config, Spi};
+use embassy_stm32::time::{hz, mhz}; 
+use embassy_stm32::timer::simple_pwm::{PwmPin, SimplePwm}; 
+use embassy_time::{Duration, Instant, Timer}; 
+
+use embedded_hal_bus::spi::ExclusiveDevice;
+use max7219::MAX7219;
+
+use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
+use embassy_sync::channel::Channel as SyncChannel; 
+use embassy_stm32::timer::Channel as PwmChannel;
+
+// Importăm explicit tipul TIM3 pentru task-ul audio
+use embassy_stm32::peripherals::TIM3;
+
+// --- STRUCTURI ȘI DATE ---
+struct NoteEvent { timestamp: u64, button_id: u8, frequency: u32 }
+
+const SONG: [NoteEvent; 12] = [
+    NoteEvent { timestamp: 3000, button_id: 0, frequency: 329 },
+    NoteEvent { timestamp: 4000, button_id: 1, frequency: 392 },
+    NoteEvent { timestamp: 5000, button_id: 2, frequency: 440 },
+    NoteEvent { timestamp: 6000, button_id: 1, frequency: 392 },
+    NoteEvent { timestamp: 7000, button_id: 0, frequency: 329 }, 
+    NoteEvent { timestamp: 7800, button_id: 0, frequency: 329 }, 
+    NoteEvent { timestamp: 8800, button_id: 1, frequency: 392 },
+    NoteEvent { timestamp: 9600, button_id: 2, frequency: 523 }, 
+    NoteEvent { timestamp: 10400, button_id: 2, frequency: 523 }, 
+    NoteEvent { timestamp: 11400, button_id: 1, frequency: 440 },
+    NoteEvent { timestamp: 12400, button_id: 0, frequency: 392 },
+    NoteEvent { timestamp: 13400, button_id: 0, frequency: 440 },
+];
+const FALL_TIME_MS: u64 = 1000; 
+
+struct ButtonPressMsg { btn_id: u8, timestamp: u64 }
+struct PlaySoundMsg { btn_id: u8, frequency: u32 }
+
+static BUTTON_CHAN: SyncChannel<ThreadModeRawMutex, ButtonPressMsg, 8> = SyncChannel::new();
+static SOUND_CHAN: SyncChannel<ThreadModeRawMutex, PlaySoundMsg, 8> = SyncChannel::new();
+
+
+// ==========================================
+// TASK 1: MONITORIZAREA BUTOANELOR
+// Acum primește direct driverele configurate (Input)
+// ==========================================
+#[embassy_executor::task]
+async fn button_monitor_task(
+    btn_0: Input<'static>,
+    btn_1: Input<'static>,
+    btn_2: Input<'static>,
+    start_time: Instant,
+) {
+    let mut last_press_0 = Instant::now();
+    let mut last_press_1 = Instant::now();
+    let mut last_press_2 = Instant::now();
+    let lockout = Duration::from_millis(200);
+
+    loop {
+        let now = Instant::now();
+        let elapsed = start_time.elapsed().as_millis() as u64;
+
+        if btn_0.is_low() && now.duration_since(last_press_0) >= lockout {
+            last_press_0 = now;
+            BUTTON_CHAN.send(ButtonPressMsg { btn_id: 0, timestamp: elapsed }).await;
+        }
+        if btn_1.is_low() && now.duration_since(last_press_1) >= lockout {
+            last_press_1 = now;
+            BUTTON_CHAN.send(ButtonPressMsg { btn_id: 1, timestamp: elapsed }).await;
+        }
+        if btn_2.is_low() && now.duration_since(last_press_2) >= lockout {
+            last_press_2 = now;
+            BUTTON_CHAN.send(ButtonPressMsg { btn_id: 2, timestamp: elapsed }).await;
+        }
+        Timer::after_millis(1).await;
+    }
+}
+
+
+// ==========================================
+// TASK 2: CONTROLLER-UL AUDIO (Buzzere)
+// Acum primește direct driverul SimplePwm
+// ==========================================
+#[embassy_executor::task]
+async fn buzzer_controller_task(
+    mut pwm: SimplePwm<'static, TIM3>,
+    start_time: Instant,
+) {
+    let mut active_buzzer: Option<PwmChannel> = None;
+    let mut stop_time = 0;
+
+    loop {
+        let elapsed = start_time.elapsed().as_millis() as u64;
+
+        if let Some(ch) = active_buzzer {
+            if elapsed >= stop_time {
+                pwm.disable(ch);
+                active_buzzer = None;
+            }
+        }
+
+        if let Ok(cmd) = SOUND_CHAN.try_receive() {
+            pwm.set_frequency(hz(cmd.frequency));
+            let channel = match cmd.btn_id {
+                0 => PwmChannel::Ch1,
+                1 => PwmChannel::Ch3,
+                _ => PwmChannel::Ch4,
+            };
+            
+            pwm.set_duty(channel, pwm.get_max_duty() / 2);
+            pwm.enable(channel);
+            active_buzzer = Some(channel);
+            stop_time = elapsed + 150;
+        }
+
+        Timer::after_millis(1).await;
+    }
+}
+
+
+// ==========================================
+// TASK 3: MOTORUL DE JOC (Hit Detection)
+// ==========================================
+#[embassy_executor::task]
+async fn game_engine_task(start_time: Instant) {
+    let mut target_index = 0;
+    let mut total_score: u32 = 0;
+
+    loop {
+        let elapsed = start_time.elapsed().as_millis() as u64;
+
+        if target_index < SONG.len() {
+            let target_note = &SONG[target_index];
+
+            if elapsed > target_note.timestamp + 200 {
+                defmt::println!("MISS (Expirat)! Ai ratat nota {}. Scor: {}", target_index + 1, total_score);
+                target_index += 1; 
+            } else {
+                if let Ok(press) = BUTTON_CHAN.try_receive() {
+                    let dist = (press.timestamp as i64 - target_note.timestamp as i64).abs();
+                    
+                    if dist > 1000 {
+                        // Spam ignorat
+                    } else if press.btn_id == target_note.button_id {
+                        
+                        SOUND_CHAN.send(PlaySoundMsg { 
+                            btn_id: target_note.button_id, 
+                            frequency: target_note.frequency 
+                        }).await;
+
+                        if dist <= 100 {
+                            total_score += 100;
+                            defmt::println!("PERFECT! (+100) la {}ms | Scor: {}", press.timestamp, total_score);
+                            target_index += 1;
+                        } else if dist <= 200 {
+                            total_score += 50;
+                            defmt::println!("GOOD! (+50) la {}ms | Scor: {}", press.timestamp, total_score);
+                            target_index += 1;
+                        } else {
+                            defmt::println!("MISS (Devreme/Tarziu)! la {}ms", press.timestamp);
+                            target_index += 1;
+                        }
+                    } else {
+                        defmt::println!("MISS (Buton gresit)!");
+                        target_index += 1;
+                    }
+                }
+            }
+        }
+        Timer::after_millis(1).await;
+    }
+}
+
+
+// ==========================================
+// MAIN (Motorul Vizual)
+// ==========================================
+#[embassy_executor::main]
+async fn main(spawner: Spawner) {
+    let p = embassy_stm32::init(Default::default());
+    let start_time = Instant::now();
+
+    defmt::println!("Sistem asincron pornit! Initializam hardware-ul...");
+
+    // 1. Inițializăm Butoanele AICI
+    let btn_0 = Input::new(p.PF15, Pull::Up);
+    let btn_1 = Input::new(p.PF13, Pull::Up);
+    let btn_2 = Input::new(p.PF12, Pull::Up);
+
+    // 2. Inițializăm PWM-ul AICI
+    let buzz1_pin = PwmPin::new(p.PC6, OutputType::PushPull);
+    let buzz2_pin = PwmPin::new(p.PC8, OutputType::PushPull);
+    let buzz3_pin = PwmPin::new(p.PC9, OutputType::PushPull);
+    let pwm = SimplePwm::new(p.TIM3, Some(buzz1_pin), None, Some(buzz2_pin), Some(buzz3_pin), hz(440), Default::default());
+
+    // 3. Lansăm Task-urile pasându-le componentele gata configurate
+    // Observă cum .unwrap() este plasat pe rezultatul apelului funcției, nu pe spawn()
+    spawner.spawn(button_monitor_task(btn_0, btn_1, btn_2, start_time).unwrap());
+    spawner.spawn(buzzer_controller_task(pwm, start_time).unwrap());
+    spawner.spawn(game_engine_task(start_time).unwrap());
+
+    // 4. Inițializăm Matricea (Rămâne în Main)
+    let mut spi_config = Config::default();
+    spi_config.frequency = mhz(1); 
+    let spi_bus = Spi::new_blocking_txonly(p.SPI1, p.PA5, p.PA7, spi_config);
+    let cs_pin = Output::new(p.PA4, Level::High, Speed::High);
+    let spi_device = ExclusiveDevice::new_no_delay(spi_bus, cs_pin);
+    let mut matrix = MAX7219::from_spi(4, spi_device).unwrap();
+
+    matrix.power_on().unwrap();
+    for m in 0..4 {
+        matrix.set_intensity(m, 5).unwrap(); 
+        matrix.clear_display(m).unwrap();    
+    }
+
+    let mut game_board: [u32; 8] = [0; 8];
+
+    loop {
+        let elapsed = start_time.elapsed().as_millis() as u64;
+
+        for row in 0..8 { game_board[row] = 0; }
+
+        for note in SONG.iter() {
+            if elapsed + FALL_TIME_MS >= note.timestamp && elapsed <= note.timestamp + 200 {
+                let mut pos: i32 = -1; 
+                if elapsed <= note.timestamp {
+                    let time_left = note.timestamp - elapsed;
+                    pos = ((time_left * 31) / FALL_TIME_MS) as i32;
+                }
+
+                if pos >= 0 && pos <= 31 {
+                    let mask = if pos == 31 { 1 << 31 } else { 3 << pos };
+                    if note.button_id == 0 { game_board[0] |= mask; game_board[1] |= mask; } 
+                    else if note.button_id == 1 { game_board[3] |= mask; game_board[4] |= mask; } 
+                    else if note.button_id == 2 { game_board[6] |= mask; game_board[7] |= mask; }
+                }
+            }
+        }
+
+        for m in 0..4 {
+            let mut matrix_data = [0u8; 8];
+            for row in 0..8 { matrix_data[row] = game_board[row].to_be_bytes()[m]; }
+            matrix.write_raw(m, &matrix_data).unwrap();
+        }
+
+        Timer::after_millis(15).await;
+    }
+}

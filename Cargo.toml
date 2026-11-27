@@ -1,0 +1,36 @@
+[package]
+name = "IronBeats"
+version = "0.1.0"
+edition = "2021"
+[[bin]]
+name = "oled"
+path = "src/bin/oled.rs"
+
+[[bin]]
+name = "led_matrix"
+path = "src/bin/led_matrix.rs"
+
+[profile.dev]
+opt-level = 3
+debug = true
+
+[profile.release]
+opt-level = 3
+debug = true
+
+[dependencies]
+embassy-stm32 = { git = "https://github.com/embassy-rs/embassy", features = ["stm32f767zi", "single-bank", "defmt", "time-driver-any", "time", "exti"] }
+embassy-executor = { git = "https://github.com/embassy-rs/embassy", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-time     = { git = "https://github.com/embassy-rs/embassy", features = ["defmt"] }
+defmt             = "0.3"
+defmt-rtt         = "0.4"
+panic-probe       = { version = "0.3", features = ["print-defmt"] }
+cortex-m          = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt       = "0.7"
+max7219 = "0.5"
+embedded-hal-bus = "0.1"
+embedded-hal = "0.2.7"
+embassy-sync = { git = "https://github.com/embassy-rs/embassy", features = ["defmt"] }
+sh1106 = "0.4.0"
+embedded-graphics = "0.7.1"
+heapless = "0.8.0"
