@@ -91,7 +91,7 @@ Main Menu
 
 ## 🔧 Hardware Design
 
-![Wiring Diagram](images/wiring.png)
+![Wiring Diagram](images/wiring.svg)
 
 The system is powered over USB (5V). All logic runs at 3.3V via the onboard regulator.
 
